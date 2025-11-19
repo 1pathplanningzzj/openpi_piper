@@ -10,9 +10,9 @@ import shutil
 from typing import Literal
 
 import h5py
-from lerobot.common.datasets.lerobot_dataset import LEROBOT_HOME
+from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME as LEROBOT_HOME
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.common.datasets.push_dataset_to_hub._download_raw import download_raw
+# 移除不存在的download_raw导入
 import numpy as np
 import torch
 import tqdm
@@ -229,7 +229,6 @@ def populate_dataset(
 def port_aloha(
     raw_dir: Path,
     repo_id: str,
-    raw_repo_id: str | None = None,
     task: str = "DEBUG",
     *,
     episodes: list[int] | None = None,
@@ -241,10 +240,9 @@ def port_aloha(
     if (LEROBOT_HOME / repo_id).exists():
         shutil.rmtree(LEROBOT_HOME / repo_id)
 
+    # 直接检查数据目录是否存在，不尝试下载
     if not raw_dir.exists():
-        if raw_repo_id is None:
-            raise ValueError("raw_repo_id must be provided if raw_dir does not exist")
-        download_raw(raw_dir, repo_id=raw_repo_id)
+        raise ValueError(f"Raw data directory does not exist: {raw_dir}")
 
     hdf5_files = sorted(raw_dir.glob("episode_*.hdf5"))
 

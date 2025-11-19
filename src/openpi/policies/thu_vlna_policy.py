@@ -10,7 +10,7 @@ from openpi.models import model as _model
 def make_one_arm_example() -> dict:
     """Creates a random input example for the One Arm policy."""
     return {
-        "observation/state": np.random.rand(8),
+        "observation/state": np.random.rand(7),
         "observation/image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "observation/wrist_image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "prompt": "do something",

@@ -18,6 +18,7 @@ class EnvMode(enum.Enum):
     ALOHA_SIM = "aloha_sim"
     DROID = "droid"
     LIBERO = "libero"
+    THU_VLNA = "thu_vlna"
 
 
 @dataclasses.dataclass
@@ -72,6 +73,10 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
     EnvMode.LIBERO: Checkpoint(
         config="pi05_libero",
         dir="gs://openpi-assets/checkpoints/pi05_libero",
+    ),
+    EnvMode.THU_VLNA: Checkpoint(
+        config="pi0_vlna_finetune",
+        dir="/root/autodl-tmp/checkpoints/vlna_pi0_base_up_down_1117_xla_ckpt27k/"
     ),
 }
 
