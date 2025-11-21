@@ -10,8 +10,10 @@ import io
 import base64
 
 # 数据路径
-pkl_root = '/root/autodl-tmp/aloha_arm_only/down_instructed'
-pkl_path = pkl_root + '/episode_10.pkl'
+# pkl_root = '/root/autodl-tmp/aloha_arm_only/down_instructed'
+pkl_root = '/root/autodl-tmp/aloha_arm_only_trimmed'
+pkl_path = pkl_root + '/episode_59.pkl'
+# pkl_path = './test.pkl'
 
 def load_data(pkl_path):
     """加载pickle数据文件"""

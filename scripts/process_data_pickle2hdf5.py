@@ -127,7 +127,7 @@ if __name__ == "__main__":
         default="down",                                                                                      #TODO                  
         help="The name of the task (e.g., beat_block_hammer)",
     )
-    parser.add_argument('--load_dir', type=str, default='/root/autodl-tmp/aloha_arm_only/down_instructed', # TODO
+    parser.add_argument('--load_dir', type=str, default='/root/autodl-tmp/aloha_arm_only_trimmed/', # TODO
                         help='Directory containing pickle files')
     parser.add_argument("--setting", type=str, default='pi0')
     parser.add_argument(
@@ -144,7 +144,7 @@ if __name__ == "__main__":
     setting = args.setting
     expert_data_num = args.expert_data_num
     load_dir = args.load_dir
-    target_dir = f"/root/autodl-tmp/aloha_arm_only_process_data/{task_name}-{setting}-{expert_data_num}"               #TODO
+    target_dir = f"/root/autodl-tmp/aloha_arm_only_trimmed_process_data/{task_name}-{setting}-{expert_data_num}"               #TODO
     begin = data_transform(
         load_dir,
         target_dir,
