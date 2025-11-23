@@ -1,5 +1,5 @@
 train_config_name=pi0_vlna_finetune
-exp_name=vlna_pi0_base_up_down_1121
+exp_name=vlna_pi0_base_up_down_1121_r2
 gpu_use=0
 
 export CUDA_VISIBLE_DEVICES=$gpu_use

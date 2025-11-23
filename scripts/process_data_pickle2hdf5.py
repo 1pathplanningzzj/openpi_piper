@@ -124,7 +124,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--task_name",
         type=str,
-        default="down",                                                                                      #TODO                  
+        default="up_down",                                                                                      #TODO                  
         help="The name of the task (e.g., beat_block_hammer)",
     )
     parser.add_argument('--load_dir', type=str, default='/root/autodl-tmp/aloha_arm_only_trimmed/', # TODO
