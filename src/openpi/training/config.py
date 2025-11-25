@@ -776,6 +776,23 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=30000,
         fsdp_devices=1,
+        save_interval=3000,
+    ),
+
+    TrainConfig(
+        name='pi0_vlna_finetune_trimmed',
+        model=pi0_config.Pi0Config(action_horizon=30),
+        data=VlnaLeRobotLiberoDataConfig(
+            repo_id='tsinghua_vlna/up-down-1122-trimmed',
+            base_config=DataConfig(prompt_from_task=True),
+            #adapt_to_pi=False,
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=10000,
+        fsdp_devices=1,
+        save_interval=3000,
     ),
 
     TrainConfig(
