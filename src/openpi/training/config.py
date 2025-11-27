@@ -783,7 +783,7 @@ _CONFIGS = [
         name='pi0_vlna_finetune_trimmed',
         model=pi0_config.Pi0Config(action_horizon=30),
         data=VlnaLeRobotLiberoDataConfig(
-            repo_id='tsinghua_vlna/up-down-1122-trimmed',
+            repo_id='tsinghua_vlna/up-down-1127-with-fix',
             base_config=DataConfig(prompt_from_task=True),
             #adapt_to_pi=False,
             extra_delta_transform=True,

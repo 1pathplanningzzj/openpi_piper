@@ -21,7 +21,7 @@ import json
 import os
 import fnmatch
 
-REPO_NAME = "tsinghua_vlna/up-down-0924"  # Name of the output dataset, also used for the Hugging Face Hub
+REPO_NAME = "tsinghua_vlna/up-down-1127-with-fix"  # Name of the output dataset, also used for the Hugging Face Hub
 # RAW_DATASET_NAMES = [
 #     "libero_10_no_noops",
 #     "libero_goal_no_noops",
@@ -161,7 +161,7 @@ def main(data_dir: str, *, push_to_hub: bool = False):
     assert os.path.exists(data_dir), f"Data directory {data_dir} does not exist"
 
     hdf5_files = []
-    for root, _, files in os.walk(data_dir):
+    for root, _, files in os.walk(data_dir, followlinks=True):
         for filename in fnmatch.filter(files, '*.hdf5'):
             hdf5_files.append(os.path.join(root, filename))
     

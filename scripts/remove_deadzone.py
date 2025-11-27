@@ -95,13 +95,6 @@ def remove_deadzone(pkl_path, output_path):
     print(f"原始数据长度: {original_length} 帧")
     print(f"原始数据字段: {list(data.keys())}")
     
-    # 如果数据长度超过阈值，跳过此文件
-    if original_length > MAX_TIMESTEP_LENGTH:
-        print(f"⏭️ 数据长度 ({original_length}) 超过阈值 ({MAX_TIMESTEP_LENGTH})，跳过此文件")
-        return None
-    
-    print(f"数据长度检查通过: {original_length} <= {MAX_TIMESTEP_LENGTH}")
-    
     # 进行去噪处理
     denoised_qvel = denoise_qvel(qvel_data)
     
@@ -128,6 +121,17 @@ def remove_deadzone(pkl_path, output_path):
         
         print(f"删除后数据长度: {len(new_data['/observations/qvel'])} 帧")
         print(f"删除了 {start_idx} 帧无动作数据")
+    
+    # 在删除dead zone后检查数据长度是否超过阈值
+    processed_length = len(new_data['/observations/qvel'])
+    print(f"处理后数据长度: {processed_length} 帧")
+    
+    # 如果处理后的数据长度超过阈值，跳过此文件
+    if processed_length > MAX_TIMESTEP_LENGTH:
+        print(f"⏭️ 处理后数据长度 ({processed_length}) 超过阈值 ({MAX_TIMESTEP_LENGTH})，跳过此文件")
+        return None
+    
+    print(f"数据长度检查通过: {processed_length} <= {MAX_TIMESTEP_LENGTH}")
     
     # 保存结果
     if output_path is None:
@@ -220,8 +224,8 @@ def process_folder(input_folder, output_folder):
 def main():
     """主函数 - 使用命令行参数"""
     parser = argparse.ArgumentParser(description='批量处理pkl文件，去除开头无动作区间')
-    parser.add_argument('--input', type=str, default='/root/autodl-tmp/aloha_arm_only')
-    parser.add_argument('--output', type=str, default='/root/autodl-tmp/aloha_arm_only_trimmed')
+    parser.add_argument('--input', type=str, default='/root/autodl-tmp/aloha_arm_only_1126/down')
+    parser.add_argument('--output', type=str, default='/root/autodl-tmp/aloha_arm_only_1126_trimmed/down')
     
     args = parser.parse_args()
     input_folder = args.input
