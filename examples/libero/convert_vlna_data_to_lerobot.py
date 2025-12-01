@@ -21,7 +21,7 @@ import json
 import os
 import fnmatch
 
-REPO_NAME = "tsinghua_vlna/up-down-1127-with-fix"  # Name of the output dataset, also used for the Hugging Face Hub
+REPO_NAME = "tsinghua_vlna/up-down-1201-trimmed"  # Name of the output dataset, also used for the Hugging Face Hub
 # RAW_DATASET_NAMES = [
 #     "libero_10_no_noops",
 #     "libero_goal_no_noops",

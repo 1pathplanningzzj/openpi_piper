@@ -71,9 +71,30 @@ def find_action_start_index(qvel_data):
     # 如果所有时刻都没有动作，返回0
     return 0
 
+def find_action_end_index(qvel_data):
+    """
+    找到最后一个有动作的时刻索引
+    
+    Args:
+        qvel_data: list of arrays, denoised qvel data
+        
+    Returns:
+        end_idx: 最后一个有动作的时刻索引，如果没有找到则返回len(qvel_data)-1
+    """
+    num_timesteps = len(qvel_data)
+    
+    # 从后向前遍历
+    for t in range(num_timesteps - 1, -1, -1):
+        # 检查当前时刻所有关节速度是否都不为0
+        if any(abs(qvel_data[t][joint]) > 1e-6 for joint in range(len(qvel_data[0]))):
+            return t
+    
+    # 如果所有时刻都没有动作，返回最后一个索引
+    return num_timesteps - 1
+
 def remove_deadzone(pkl_path, output_path):
     """
-    移除pkl文件开头的无动作区间
+    移除pkl文件开头和结尾的无动作区间
     
     Args:
         pkl_path: 输入pkl文件路径
@@ -100,12 +121,16 @@ def remove_deadzone(pkl_path, output_path):
     
     print(f"qvel数据形状: {len(denoised_qvel)} 帧 x {len(denoised_qvel[0])} 关节")
     
-    # 找到第一个有动作的时刻
+    # 找到第一个和最后一个有动作的时刻
     start_idx = find_action_start_index(denoised_qvel)
-    print(f"第一个有动作的时刻: 第 {start_idx} 帧")
+    end_idx = find_action_end_index(denoised_qvel)
     
-    if start_idx == 0:
-        print("数据开头就有动作，无需删除")
+    print(f"第一个有动作的时刻: 第 {start_idx} 帧")
+    print(f"最后一个有动作的时刻: 第 {end_idx} 帧")
+    
+    # 如果开头和结尾都有动作，无需删除
+    if start_idx == 0 and end_idx == original_length - 1:
+        print("数据开头和结尾都有动作，无需删除")
         new_data = data
     else:
         # 删除无动作区间
@@ -115,12 +140,13 @@ def remove_deadzone(pkl_path, output_path):
                 # instructions字段不是时序排列
                 new_data[key] = value
             else:
-                # 对于列表类型的数据（时间序列），删除开头部分
+                # 对于列表类型的数据（时间序列），删除开头和结尾部分
                 assert isinstance(value, list)
-                new_data[key] = value[start_idx:]
+                new_data[key] = value[start_idx:end_idx+1]
         
         print(f"删除后数据长度: {len(new_data['/observations/qvel'])} 帧")
-        print(f"删除了 {start_idx} 帧无动作数据")
+        print(f"删除了开头 {start_idx} 帧无动作数据")
+        print(f"删除了结尾 {original_length - end_idx - 1} 帧无动作数据")
     
     # 在删除dead zone后检查数据长度是否超过阈值
     processed_length = len(new_data['/observations/qvel'])
@@ -223,9 +249,9 @@ def process_folder(input_folder, output_folder):
 
 def main():
     """主函数 - 使用命令行参数"""
-    parser = argparse.ArgumentParser(description='批量处理pkl文件，去除开头无动作区间')
-    parser.add_argument('--input', type=str, default='/root/autodl-tmp/aloha_arm_only_1126/down')
-    parser.add_argument('--output', type=str, default='/root/autodl-tmp/aloha_arm_only_1126_trimmed/down')
+    parser = argparse.ArgumentParser(description='批量处理pkl文件，去除开头和结尾无动作区间')
+    parser.add_argument('--input', type=str, default='/root/autodl-tmp/aloha_arm_only_1126/up')
+    parser.add_argument('--output', type=str, default='/root/autodl-tmp/aloha_arm_only_1126_trimmed/up')
     
     args = parser.parse_args()
     input_folder = args.input
@@ -238,7 +264,7 @@ def main():
     
     # 显示设置
     print("=" * 50)
-    print("批量pkl文件去死区处理工具")
+    print("批量pkl文件去死区处理工具（开头和结尾）")
     print("=" * 50)
     print(f"📁 输入文件夹: {input_folder}")
     print(f"📁 输出文件夹: {output_folder}")
