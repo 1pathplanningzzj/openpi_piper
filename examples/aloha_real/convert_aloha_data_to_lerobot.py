@@ -39,15 +39,9 @@ def create_empty_dataset(
     has_velocity: bool = False,
     has_effort: bool = False,
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
+    root: Path | None = None,
 ) -> LeRobotDataset:
     motors = [
-        "right_waist",
-        "right_shoulder",
-        "right_elbow",
-        "right_forearm_roll",
-        "right_wrist_angle",
-        "right_wrist_rotate",
-        "right_gripper",
         "left_waist",
         "left_shoulder",
         "left_elbow",
@@ -58,9 +52,7 @@ def create_empty_dataset(
     ]
     cameras = [
         "cam_high",
-        "cam_low",
         "cam_left_wrist",
-        "cam_right_wrist",
     ]
 
     features = {
@@ -109,8 +101,9 @@ def create_empty_dataset(
             ],
         }
 
-    if Path(LEROBOT_HOME / repo_id).exists():
-        shutil.rmtree(LEROBOT_HOME / repo_id)
+    root = root or LEROBOT_HOME
+    if (root / repo_id).exists():
+        shutil.rmtree(root / repo_id)
 
     return LeRobotDataset.create(
         repo_id=repo_id,
@@ -122,6 +115,7 @@ def create_empty_dataset(
         image_writer_processes=dataset_config.image_writer_processes,
         image_writer_threads=dataset_config.image_writer_threads,
         video_backend=dataset_config.video_backend,
+        root=root,
     )
 
 
@@ -155,7 +149,9 @@ def load_raw_images_per_camera(ep: h5py.File, cameras: list[str]) -> dict[str, n
             # load one compressed image after the other in RAM and uncompress
             imgs_array = []
             for data in ep[f"/observations/images/{camera}"]:
-                imgs_array.append(cv2.cvtColor(cv2.imdecode(data, 1), cv2.COLOR_BGR2RGB))
+                # Ensure data is treated as a numpy array of bytes (uint8)
+                data_bytes = np.frombuffer(data, dtype=np.uint8)
+                imgs_array.append(cv2.cvtColor(cv2.imdecode(data_bytes, 1), cv2.COLOR_BGR2RGB))
             imgs_array = np.array(imgs_array)
 
         imgs_per_cam[camera] = imgs_array
@@ -181,9 +177,7 @@ def load_raw_episode_data(
             ep,
             [
                 "cam_high",
-                "cam_low",
                 "cam_left_wrist",
-                "cam_right_wrist",
             ],
         )
 
@@ -219,9 +213,12 @@ def populate_dataset(
             if effort is not None:
                 frame["observation.effort"] = effort[i]
 
+            # 强制添加 task 字段，以规避验证错误
+            frame["task"] = task
+
             dataset.add_frame(frame)
 
-        dataset.save_episode(task=task)
+        dataset.save_episode()
 
     return dataset
 
@@ -236,15 +233,33 @@ def port_aloha(
     is_mobile: bool = False,
     mode: Literal["video", "image"] = "image",
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
+    local_dir: Path | None = None,
 ):
-    if (LEROBOT_HOME / repo_id).exists():
-        shutil.rmtree(LEROBOT_HOME / repo_id)
+    root = local_dir or LEROBOT_HOME
+    
+    # 彻底清理目标目录，防止 FileExistsError
+    # 如果指定了 local_dir，并且它就是要创建的 dataset 根目录 (LeRobotDataset 可能会试图创建它)
+    if local_dir and local_dir.exists():
+        print(f"Removing existing local dir: {local_dir}")
+        shutil.rmtree(local_dir)
+    elif (root / repo_id).exists():
+        print(f"Removing existing repo dir: {root / repo_id}")
+        shutil.rmtree(root / repo_id)
 
     # 直接检查数据目录是否存在，不尝试下载
     if not raw_dir.exists():
         raise ValueError(f"Raw data directory does not exist: {raw_dir}")
 
-    hdf5_files = sorted(raw_dir.glob("episode_*.hdf5"))
+    # 支持嵌套目录查找 (process_data_pickle2hdf5.py 会生成 episode_x/episode_x.hdf5)
+    hdf5_files = sorted(raw_dir.glob("*/episode_*.hdf5"))
+    if not hdf5_files:
+        # 回退到旧的平铺结构查找
+        hdf5_files = sorted(raw_dir.glob("episode_*.hdf5"))
+    
+    if not hdf5_files:
+        raise ValueError(f"No HDF5 files found in {raw_dir} (checked '*/episode_*.hdf5' and 'episode_*.hdf5')")
+    
+    print(f"Found {len(hdf5_files)} episodes.")
 
     dataset = create_empty_dataset(
         repo_id,
@@ -253,6 +268,7 @@ def port_aloha(
         has_effort=has_effort(hdf5_files),
         has_velocity=has_velocity(hdf5_files),
         dataset_config=dataset_config,
+        root=root,
     )
     dataset = populate_dataset(
         dataset,
@@ -260,7 +276,7 @@ def port_aloha(
         task=task,
         episodes=episodes,
     )
-    dataset.consolidate()
+    # dataset.consolidate()
 
     if push_to_hub:
         dataset.push_to_hub()

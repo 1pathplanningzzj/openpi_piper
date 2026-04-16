@@ -434,6 +434,59 @@ class VlnaLeRobotLiberoDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotCustomDataConfig(DataConfigFactory):
+    """Config for custom LeRobot dataset (e.g. single arm)."""
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "image": {
+                            "base_0_rgb": "observation.images.cam_high",
+                            "left_wrist_0_rgb": "observation.images.cam_left_wrist",
+                            # Map left wrist camera to right wrist slot as well to satisfy the model expectation of 3 cameras.
+                            "right_wrist_0_rgb": "observation.images.cam_left_wrist", 
+                        },
+                        "state": "observation.state",
+                        "actions": "action",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+        
+        # Data transforms: convert absolute actions to delta actions for PI0 training
+        # PI0 models are trained on delta actions (relative to current state).
+        # Your data has absolute actions, so we need to convert them.
+        # Gripper (7th action) remains absolute.
+        data_transforms = _transforms.Group(
+            inputs=[],
+            outputs=[],
+        )
+        
+        # Convert first 6 actions (joints) from absolute to delta, keep gripper (7th) as absolute。
+        # Here we have a single arm with 7 action dims: [joint1..joint6, gripper].
+        # So the mask length must be 7: 6 True (joints) + 1 False (gripper).
+        delta_action_mask = _transforms.make_bool_mask(6, -1)
+        data_transforms = data_transforms.push(
+            inputs=[_transforms.DeltaActions(delta_action_mask)],
+            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+        )
+        
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -1084,6 +1137,32 @@ _CONFIGS = [
         overwrite=True,
         exp_name="debug_pi05",
         wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="my_real_data_config",
+        model=pi0_config.Pi0Config(action_dim=7),
+        data=LeRobotCustomDataConfig(
+            # Since our dataset is at /data/.../lerobot_dataset_output, and does NOT contain the 'local/put_green_square' subdirectory structure
+            # (based on ls output: /data/zijianzhang/lerobot_dataset_output/meta directly exists)
+            # This means the "repo_id" technically doesn't match the folder structure if we consider LEROBOT_HOME to be the parent.
+            # But wait, compute_norm_stats failed looking for '/data/.../lerobot_dataset_output/local/put_green_square/meta/info.json'
+            # While the file is at '/data/.../lerobot_dataset_output/meta/info.json'.
+            # This implies that HF_LEROBOT_HOME is set to '/data/zijianzhang/lerobot_dataset_output'
+            # and repo_id is 'local/put_green_square'. LeRobot expects HOME/repo_id/meta.
+            
+            # Since our output dir ALREADY IS the dataset root, we should either:
+            # 1. Move the content of lerobot_dataset_output into a subdirectory 'local/put_green_square'
+            # 2. OR Set HF_LEROBOT_HOME to the *parent* directory, i.e. /data/zijianzhang
+            #    BUT that directory might not be clean or dedicated.
+            # 3. OR change repo_id in config to be empty? No.
+            
+            
+            repo_id="local/put_green_square",
+        ),
+        batch_size=8,
+        num_train_steps=20000,
+        exp_name="my_real_run",
+        checkpoint_base_dir="/data/zijianzhang/real_robot_train_ckpts",
     ),
     #
     # RoboArena configs.

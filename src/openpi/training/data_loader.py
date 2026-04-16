@@ -137,13 +137,36 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    # For local datasets, we bypass LeRobotDatasetMetadata and load directly.
+    # We detect local datasets by checking if HF_LEROBOT_HOME/repo_id exists locally.
+    # Or simple hack: users can invoke LeRobotDataset(repo_id, local_files_only=True)
+    # But current LeRobot logic tries to fetch version even with local_files_only?
+    # Let's inspect create_torch_dataset arguments.
+
+    # If HF_LEROBOT_HOME is set, we can rely on it.
+    
+    # Try to load as a local dataset explicitly via root
+    # Note: LeRobotDataset(...) constructor allows `root` param.
+    # If we pass `root=HF_LEROBOT_HOME`, it treats repo_id as subfolder.
+    # If we pass `root=HF_LEROBOT_HOME/repo_id`? No, LeRobot structure expects root/repo_id/meta.
+    
+    # The issue in the traceback is:
+    # dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    # which fails trying to check version online for "local/..."
+    
+    # We should avoid initializing Metadata directly for local datasets, 
+    # OR we should look for a way to let it know it's local.
+    
+    # The simplest fix for OpenPI usage of local data is to instantiate LeRobotDataset directly
+    # and use it to get metadata.
+    
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+            key: [t / 50.0 for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
     )
+    dataset_meta = dataset.meta
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])

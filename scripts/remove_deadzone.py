@@ -1,9 +1,6 @@
 import pickle
 import numpy as np
 
-# 全局参数：时间戳长度阈值，超过此值的数据片段将被过滤掉
-MAX_TIMESTEP_LENGTH = 90
-
 def denoise_qvel(qvel_data):
     """
     对qvel数据进行去噪处理
@@ -148,16 +145,9 @@ def remove_deadzone(pkl_path, output_path):
         print(f"删除了开头 {start_idx} 帧无动作数据")
         print(f"删除了结尾 {original_length - end_idx - 1} 帧无动作数据")
     
-    # 在删除dead zone后检查数据长度是否超过阈值
+    # 在删除 dead zone 后，仅打印处理后的长度，不再做丢弃过滤
     processed_length = len(new_data['/observations/qvel'])
     print(f"处理后数据长度: {processed_length} 帧")
-    
-    # 如果处理后的数据长度超过阈值，跳过此文件
-    if processed_length > MAX_TIMESTEP_LENGTH:
-        print(f"⏭️ 处理后数据长度 ({processed_length}) 超过阈值 ({MAX_TIMESTEP_LENGTH})，跳过此文件")
-        return None
-    
-    print(f"数据长度检查通过: {processed_length} <= {MAX_TIMESTEP_LENGTH}")
     
     # 保存结果
     if output_path is None:
@@ -193,12 +183,9 @@ def process_folder(input_folder, output_folder):
                 pkl_files.append(os.path.join(root, file))
     
     print(f"找到 {len(pkl_files)} 个pkl文件需要处理")
-    print(f"时间戳长度阈值: {MAX_TIMESTEP_LENGTH} 帧")
-    print(f"将过滤掉长度超过 {MAX_TIMESTEP_LENGTH} 帧的数据片段")
     
     # 处理每个pkl文件
     processed_count = 0
-    filtered_count = 0
     error_count = 0
     
     for i, pkl_path in enumerate(pkl_files):
@@ -223,16 +210,10 @@ def process_folder(input_folder, output_folder):
             counter += 1
         
         try:
-            # 处理文件
-            result = remove_deadzone(pkl_path, output_path)
-            
-            if result is None:
-                # 文件被过滤掉了
-                filtered_count += 1
-                print(f"⏭️ 文件被过滤（长度超过阈值），未保存")
-            else:
-                processed_count += 1
-                print(f"✅ 文件处理成功，保存到: {output_path}")
+            # 处理文件（仅裁剪静止区间，不再按长度过滤整条 demo）
+            _ = remove_deadzone(pkl_path, output_path)
+            processed_count += 1
+            print(f"✅ 文件处理成功，保存到: {output_path}")
             
         except Exception as e:
             error_count += 1
@@ -242,7 +223,6 @@ def process_folder(input_folder, output_folder):
     print(f"批量处理完成!")
     print(f"总文件数: {len(pkl_files)}")
     print(f"成功处理: {processed_count}")
-    print(f"被过滤: {filtered_count} (长度 > {MAX_TIMESTEP_LENGTH})")
     print(f"处理错误: {error_count}")
     print(f"输出目录: {output_folder}")
     print(f"{'='*60}")
