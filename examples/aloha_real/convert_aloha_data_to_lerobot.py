@@ -5,7 +5,9 @@ Example usage: uv run examples/aloha_real/convert_aloha_data_to_lerobot.py --raw
 """
 
 import dataclasses
+import json
 from pathlib import Path
+import random
 import shutil
 from typing import Literal
 
@@ -29,6 +31,46 @@ class DatasetConfig:
 
 
 DEFAULT_DATASET_CONFIG = DatasetConfig()
+
+
+def normalize_instructions(raw_instructions) -> list[str]:
+    if raw_instructions is None:
+        return []
+    if isinstance(raw_instructions, str):
+        candidates = [raw_instructions]
+    elif isinstance(raw_instructions, np.ndarray):
+        candidates = raw_instructions.tolist()
+    elif isinstance(raw_instructions, (list, tuple)):
+        candidates = list(raw_instructions)
+    else:
+        candidates = [str(raw_instructions)]
+
+    normalized = []
+    for item in candidates:
+        text = str(item).strip()
+        if text and text not in normalized:
+            normalized.append(text)
+    return normalized
+
+
+def align_feature_dim(tensor: torch.Tensor | None, target_dim: int, *, fill_value: float = 0.0) -> torch.Tensor | None:
+    if tensor is None:
+        return None
+    if tensor.ndim != 2:
+        return tensor
+
+    current_dim = tensor.shape[-1]
+    if current_dim == target_dim:
+        return tensor
+    if current_dim > target_dim:
+        return tensor[:, :target_dim]
+
+    pad = torch.full(
+        (tensor.shape[0], target_dim - current_dim),
+        fill_value,
+        dtype=tensor.dtype,
+    )
+    return torch.cat([tensor, pad], dim=-1)
 
 
 def create_empty_dataset(
@@ -160,7 +202,14 @@ def load_raw_images_per_camera(ep: h5py.File, cameras: list[str]) -> dict[str, n
 
 def load_raw_episode_data(
     ep_path: Path,
-) -> tuple[dict[str, np.ndarray], torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[
+    dict[str, np.ndarray],
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    list[str],
+]:
     with h5py.File(ep_path, "r") as ep:
         state = torch.from_numpy(ep["/observations/qpos"][:])
         action = torch.from_numpy(ep["/action"][:])
@@ -181,44 +230,87 @@ def load_raw_episode_data(
             ],
         )
 
-    return imgs_per_cam, state, action, velocity, effort
+        instructions = []
+        if "instructions_json" in ep.attrs:
+            instructions = normalize_instructions(json.loads(ep.attrs["instructions_json"]))
+        elif "primary_instruction" in ep.attrs:
+            instructions = normalize_instructions(ep.attrs["primary_instruction"])
+
+        if not instructions:
+            instructions_path = ep_path.parent / "instructions.json"
+            if instructions_path.exists():
+                with open(instructions_path, "r", encoding="utf-8") as handle:
+                    instructions = normalize_instructions(json.load(handle).get("instructions"))
+
+    target_dim = state.shape[-1]
+    velocity = align_feature_dim(velocity, target_dim, fill_value=0.0)
+    effort = align_feature_dim(effort, target_dim, fill_value=0.0)
+
+    return imgs_per_cam, state, action, velocity, effort, instructions
+
+
+def select_episode_tasks(
+    instructions: list[str],
+    fallback_task: str | None,
+    selection: Literal["first", "random", "all"],
+    rng: random.Random,
+) -> list[str]:
+    candidates = normalize_instructions(instructions)
+    if not candidates:
+        candidates = normalize_instructions(fallback_task)
+
+    if not candidates:
+        raise ValueError("Episode does not contain instructions and no fallback --task was provided.")
+
+    if selection == "first":
+        return [candidates[0]]
+    if selection == "random":
+        return [rng.choice(candidates)]
+    if selection == "all":
+        return candidates
+    raise ValueError(f"Unsupported instruction selection mode: {selection}")
 
 
 def populate_dataset(
     dataset: LeRobotDataset,
     hdf5_files: list[Path],
-    task: str,
+    task: str | None,
     episodes: list[int] | None = None,
+    *,
+    instruction_selection: Literal["first", "random", "all"] = "all",
+    instruction_seed: int = 0,
 ) -> LeRobotDataset:
     if episodes is None:
         episodes = range(len(hdf5_files))
+    rng = random.Random(instruction_seed)
 
     for ep_idx in tqdm.tqdm(episodes):
         ep_path = hdf5_files[ep_idx]
 
-        imgs_per_cam, state, action, velocity, effort = load_raw_episode_data(ep_path)
+        imgs_per_cam, state, action, velocity, effort, instructions = load_raw_episode_data(ep_path)
+        episode_tasks = select_episode_tasks(instructions, task, instruction_selection, rng)
         num_frames = state.shape[0]
 
-        for i in range(num_frames):
-            frame = {
-                "observation.state": state[i],
-                "action": action[i],
-            }
+        for episode_task in episode_tasks:
+            for i in range(num_frames):
+                frame = {
+                    "observation.state": state[i],
+                    "action": action[i],
+                }
 
-            for camera, img_array in imgs_per_cam.items():
-                frame[f"observation.images.{camera}"] = img_array[i]
+                for camera, img_array in imgs_per_cam.items():
+                    frame[f"observation.images.{camera}"] = img_array[i]
 
-            if velocity is not None:
-                frame["observation.velocity"] = velocity[i]
-            if effort is not None:
-                frame["observation.effort"] = effort[i]
+                if velocity is not None:
+                    frame["observation.velocity"] = velocity[i]
+                if effort is not None:
+                    frame["observation.effort"] = effort[i]
 
-            # 强制添加 task 字段，以规避验证错误
-            frame["task"] = task
+                frame["task"] = episode_task
 
-            dataset.add_frame(frame)
+                dataset.add_frame(frame)
 
-        dataset.save_episode()
+            dataset.save_episode()
 
     return dataset
 
@@ -226,7 +318,7 @@ def populate_dataset(
 def port_aloha(
     raw_dir: Path,
     repo_id: str,
-    task: str = "DEBUG",
+    task: str | None = None,
     *,
     episodes: list[int] | None = None,
     push_to_hub: bool = True,
@@ -234,12 +326,16 @@ def port_aloha(
     mode: Literal["video", "image"] = "image",
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
     local_dir: Path | None = None,
+    root_dir: Path | None = None,
+    instruction_selection: Literal["first", "random", "all"] = "all",
+    instruction_seed: int = 0,
 ):
-    root = local_dir or LEROBOT_HOME
-    
-    # 彻底清理目标目录，防止 FileExistsError
-    # 如果指定了 local_dir，并且它就是要创建的 dataset 根目录 (LeRobotDataset 可能会试图创建它)
-    if local_dir and local_dir.exists():
+    root = root_dir or local_dir or LEROBOT_HOME
+
+    if root_dir is not None and (root / repo_id).exists():
+        print(f"Removing existing repo dir: {root / repo_id}")
+        shutil.rmtree(root / repo_id)
+    elif local_dir and local_dir.exists():
         print(f"Removing existing local dir: {local_dir}")
         shutil.rmtree(local_dir)
     elif (root / repo_id).exists():
@@ -275,6 +371,8 @@ def port_aloha(
         hdf5_files,
         task=task,
         episodes=episodes,
+        instruction_selection=instruction_selection,
+        instruction_seed=instruction_seed,
     )
     # dataset.consolidate()
 

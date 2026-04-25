@@ -39,6 +39,18 @@ def test_delta_actions_noop():
     assert transform(item) is item
 
 
+def test_delta_actions_temporal_state_uses_current_frame():
+    item = {
+        "state": np.array([[10, 20, 30], [100, 200, 300]]),
+        "actions": np.array([[13, 24, 35], [15, 26, 37]]),
+    }
+
+    transform = _transforms.DeltaActions(mask=[True, True, False])
+    transformed = transform(item)
+
+    assert np.all(transformed["actions"] == np.array([[3, 4, 35], [5, 6, 37]]))
+
+
 def test_absolute_actions():
     item = {"state": np.array([1, 2, 3]), "actions": np.array([[3, 4, 5], [5, 6, 7]])}
 
@@ -62,9 +74,41 @@ def test_absolute_actions_noop():
     assert transform(item) is item
 
 
+def test_absolute_actions_temporal_state_uses_current_frame():
+    item = {
+        "state": np.array([[10, 20, 30], [100, 200, 300]]),
+        "actions": np.array([[3, 4, 35], [5, 6, 37]]),
+    }
+
+    transform = _transforms.AbsoluteActions(mask=[True, True, False])
+    transformed = transform(item)
+
+    assert np.all(transformed["actions"] == np.array([[13, 24, 35], [15, 26, 37]]))
+
+
 def test_make_bool_mask():
     assert _transforms.make_bool_mask(2, -2, 2) == (True, True, False, False, True, True)
     assert _transforms.make_bool_mask(2, 0, 2) == (True, True, True, True)
+
+
+def test_resize_images_channel_first_single_image():
+    image = np.arange(3 * 2 * 4, dtype=np.float32).reshape(3, 2, 4) / 255.0
+    data = {"image": {"cam": image}}
+
+    transformed = _transforms.ResizeImages(height=2, width=4)(data)
+
+    assert transformed["image"]["cam"].shape == (2, 4, 3)
+    assert transformed["image"]["cam"].dtype == np.uint8
+
+
+def test_resize_images_channel_first_sequence():
+    image = np.arange(2 * 3 * 2 * 4, dtype=np.float32).reshape(2, 3, 2, 4) / 255.0
+    data = {"image": {"cam": image}}
+
+    transformed = _transforms.ResizeImages(height=2, width=4)(data)
+
+    assert transformed["image"]["cam"].shape == (2, 2, 4, 3)
+    assert transformed["image"]["cam"].dtype == np.uint8
 
 
 def test_tokenize_prompt():

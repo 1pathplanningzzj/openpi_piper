@@ -1,6 +1,8 @@
 from flax import nnx
 import jax
+import numpy as np
 import pytest
+import torch
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
@@ -73,6 +75,40 @@ def test_pi0_fast_lora_model():
 
     lora_state_elems = list(model_state.filter(lora_filter))
     assert len(lora_state_elems) > 0
+
+
+def test_observation_from_dict_temporal_torch_images():
+    obs = _model.Observation.from_dict(
+        {
+            "image": {"cam": torch.randint(0, 255, (2, 3, 3, 8, 8), dtype=torch.uint8)},
+            "image_mask": {"cam": torch.tensor([True, False])},
+            "state": torch.randn(2, 2, 7),
+            "tokenized_prompt": torch.ones((2, 5), dtype=torch.int64),
+            "tokenized_prompt_mask": torch.ones((2, 5), dtype=torch.bool),
+        }
+    )
+
+    assert obs.images["cam"].shape == (2, 3, 8, 8, 3)
+    assert obs.images["cam"].dtype == torch.float32
+    assert obs.image_masks["cam"].shape == (2, 3)
+    assert obs.tokenized_prompt.shape == (2, 3, 5)
+    assert obs.tokenized_prompt_mask.shape == (2, 3, 5)
+    assert obs.state.shape == (2, 3, 7)
+
+
+def test_observation_from_dict_aligns_temporal_state_to_images():
+    obs = _model.Observation.from_dict(
+        {
+            "image": {"cam": np.zeros((2, 4, 8, 8, 3), dtype=np.uint8)},
+            "image_mask": {"cam": np.array([True, True])},
+            "state": np.ones((2, 2, 7), dtype=np.float32),
+        }
+    )
+
+    assert obs.images["cam"].shape == (2, 4, 8, 8, 3)
+    assert obs.images["cam"].dtype == np.float32
+    assert obs.image_masks["cam"].shape == (2, 4)
+    assert obs.state.shape == (2, 4, 7)
 
 
 @pytest.mark.manual

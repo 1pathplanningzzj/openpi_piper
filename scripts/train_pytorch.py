@@ -26,10 +26,18 @@ Multi-Node Training:
 import dataclasses
 import gc
 import logging
+import math
 import os
 import platform
 import shutil
+import sys
 import time
+
+# Ensure current project's src directory is in Python path (before other paths)
+_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_src_path = os.path.join(_project_root, "src")
+if _src_path not in sys.path:
+    sys.path.insert(0, _src_path)
 
 import jax
 import numpy as np
@@ -79,8 +87,9 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory {ckpt_dir} does not exist.")
 
-    if resuming:
-        run_id = (ckpt_dir / "wandb_id.txt").read_text().strip()
+    wandb_id_path = ckpt_dir / "wandb_id.txt"
+    if resuming and wandb_id_path.exists():
+        run_id = wandb_id_path.read_text().strip()
         wandb.init(id=run_id, resume="must", project=config.project_name)
     else:
         wandb.init(
@@ -88,7 +97,7 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
             config=dataclasses.asdict(config),
             project=config.project_name,
         )
-        (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
+        wandb_id_path.write_text(wandb.run.id)
 
 
 def setup_ddp():
@@ -96,7 +105,14 @@ def setup_ddp():
     use_ddp = world_size > 1
     if use_ddp and not torch.distributed.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        torch.distributed.init_process_group(backend=backend, init_method="env://")
+        # Increase timeout to 30 minutes (1800 seconds) to handle slow operations like visualization
+        import datetime
+        timeout = datetime.timedelta(seconds=1800)
+        torch.distributed.init_process_group(
+            backend=backend, 
+            init_method="env://",
+            timeout=timeout
+        )
 
         # Set up debugging environment variables for DDP issues
         if os.environ.get("TORCH_DISTRIBUTED_DEBUG") is None:
@@ -306,6 +322,144 @@ def log_memory_usage(device, step, phase="unknown"):
     )
 
 
+def compute_lora_grad_stats(model: torch.nn.Module) -> dict[str, float | int]:
+    """Compute grad/param norms for trainable LoRA parameters."""
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        model = model.module
+
+    grad_sq_sum = 0.0
+    param_sq_sum = 0.0
+    lora_param_count = 0
+    lora_with_grad_count = 0
+
+    for name, param in model.named_parameters():
+        if "lora" not in name.lower():
+            continue
+        if not param.requires_grad:
+            continue
+
+        lora_param_count += 1
+        param_sq_sum += float(param.detach().float().pow(2).sum().item())
+
+        if param.grad is not None:
+            lora_with_grad_count += 1
+            grad_sq_sum += float(param.grad.detach().float().pow(2).sum().item())
+
+    return {
+        "lora_grad_norm": math.sqrt(grad_sq_sum) if grad_sq_sum > 0 else 0.0,
+        "lora_param_norm": math.sqrt(param_sq_sum) if param_sq_sum > 0 else 0.0,
+        "lora_param_count": lora_param_count,
+        "lora_with_grad_count": lora_with_grad_count,
+    }
+
+
+
+
+def _collect_param_groups(raw_model: torch.nn.Module):
+    grouped_params = {
+        "default": [],
+        "wm_shared_backbone": [],
+        "wm_static_head": [],
+        "wm_velocity_head": [],
+    }
+
+    for name, param in raw_model.named_parameters():
+        if name.startswith("world_model.shared_backbone."):
+            grouped_params["wm_shared_backbone"].append(param)
+        elif name.startswith("world_model.static_head."):
+            grouped_params["wm_static_head"].append(param)
+        elif name.startswith("world_model.velocity_head."):
+            grouped_params["wm_velocity_head"].append(param)
+        else:
+            grouped_params["default"].append(param)
+
+    return grouped_params
+
+
+def _create_optimizer(raw_model: torch.nn.Module, config: _config.TrainConfig, peak_lr: float):
+    grouped_params = _collect_param_groups(raw_model)
+    param_groups = []
+    for group_name in ["default", "wm_shared_backbone", "wm_static_head", "wm_velocity_head"]:
+        params = grouped_params[group_name]
+        if not params:
+            continue
+        param_groups.append({
+            "name": group_name,
+            "params": params,
+            "lr": peak_lr,
+            "lr_scale": 1.0,
+        })
+
+    optim = torch.optim.AdamW(
+        param_groups,
+        lr=peak_lr,
+        betas=(config.optimizer.b1, config.optimizer.b2),
+        eps=config.optimizer.eps,
+        weight_decay=config.optimizer.weight_decay,
+    )
+    return optim
+
+
+def _set_optimizer_lr_scales(optimizer: torch.optim.Optimizer, lr_scales: dict[str, float]):
+    for pg in optimizer.param_groups:
+        pg["lr_scale"] = float(lr_scales.get(pg.get("name", "default"), 1.0))
+
+
+def _optimizer_group_lr_summary(optimizer: torch.optim.Optimizer) -> dict[str, float]:
+    return {pg.get("name", f"group_{idx}"): float(pg["lr"]) for idx, pg in enumerate(optimizer.param_groups)}
+
+
+def _stage_lr_scales(config: _config.TrainConfig, stage: int) -> dict[str, float]:
+    if stage == 1:
+        return {
+            "default": 1.0,
+            "wm_shared_backbone": 1.0,
+            "wm_static_head": 1.0,
+            "wm_velocity_head": 1.0,
+        }
+    if stage == 2:
+        world_lr_scale = max(0.0, float(getattr(config, "stage2_shared_backbone_lr_scale", 0.0)))
+        return {
+            "default": 1.0,
+            "wm_shared_backbone": world_lr_scale,
+            "wm_static_head": world_lr_scale,
+            "wm_velocity_head": world_lr_scale,
+        }
+    raise ValueError(f"Unsupported stage: {stage}")
+
+
+def _apply_stage_state(
+    raw_model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    config: _config.TrainConfig,
+    stage: int,
+    render_weight: float,
+    *,
+    is_main: bool,
+    label: str,
+):
+    raw_model.apply_world_model_stage(stage, render_weight)
+    _set_optimizer_lr_scales(optimizer, _stage_lr_scales(config, stage))
+    raw_model._stage_applied = stage
+    raw_model._active_training_stage = stage
+
+    if is_main:
+        trainability = raw_model.get_stage_trainability_summary() if hasattr(raw_model, "get_stage_trainability_summary") else {}
+        lr_scales = {pg.get("name", f"group_{idx}"): float(pg.get("lr_scale", 1.0)) for idx, pg in enumerate(optimizer.param_groups)}
+        static_head = getattr(getattr(raw_model, "world_model", None), "static_head", None)
+        image_fusion_enabled = getattr(static_head, "use_image_fusion", "n/a") if static_head is not None else "n/a"
+        logging.info(
+            "%s | render_weight=%.4f | image_fusion=%s | action_loss=%s | world_losses=%s | lr_scales=%s | trainable=%s",
+            label,
+            render_weight,
+            image_fusion_enabled,
+            getattr(raw_model, "_action_loss_enabled", "n/a"),
+            getattr(raw_model, "_world_loss_enabled", "n/a"),
+            lr_scales,
+            trainability,
+        )
+
+
 def train_loop(config: _config.TrainConfig):
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
@@ -355,6 +509,22 @@ def train_loop(config: _config.TrainConfig):
         f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size})"
     )
 
+    # Staged training changes which branches participate in backward across steps,
+    # which is incompatible with DDP static_graph mode.
+    # Stage schedule:
+    # - Stage 1: [0, stage1_steps)
+    #   Representation/world-model training only, image fusion on, action off.
+    # - Stage 2: [stage1_steps, ...)
+    #   Action-only training, image fusion stays on, world-model params frozen and world losses off.
+    stage1_steps = getattr(config, "stage1_steps", 0)
+    stage2_steps = getattr(config, "stage2_steps", 0)
+    stage3_steps = getattr(config, "stage3_steps", 0)
+    stage1_render_weight = getattr(config, "stage1_render_weight", 0.0)
+    stage2_render_weight = getattr(config, "stage2_render_weight", 0.2)
+    stage3_render_weight = getattr(config, "stage3_render_weight", 0.1)
+    stage4_render_weight = getattr(config, "stage4_render_weight", stage3_render_weight)
+    staged_training_enabled = stage1_steps > 0
+
     # Pass the original batch size to data loader - it will handle DDP splitting internally
     loader, data_config = build_datasets(config)
 
@@ -374,8 +544,30 @@ def train_loop(config: _config.TrainConfig):
         batch_size = next(iter(sample_batch["image"].values())).shape[0]
         for i in range(min(5, batch_size)):
             # Concatenate all camera views horizontally for this batch item
-            # Convert from NCHW to NHWC format for wandb
-            img_concatenated = torch.cat([img[i].permute(1, 2, 0) for img in sample_batch["image"].values()], axis=1)
+            imgs_list = []
+            for img in sample_batch["image"].values():
+                # img is [B, ..., H, W, C] (due to model.py Observation format)
+                # img[i] gets i-th batch element
+                single_img = img[i]
+                
+                # Handle Temporal Dimension [T, H, W, C]
+                if single_img.ndim == 4: 
+                    single_img = single_img[0] # Take first frame
+                
+                # Check dims. If [C, H, W] -> permute to [H, W, C].
+                # If [H, W, C], keep it. 
+                # Observation guarantees H,W,C, but let's be robust/explicit.
+                # Heuristic: C is usually 3.
+                if single_img.shape[0] == 3 and single_img.shape[-1] != 3:
+                     single_img = single_img.permute(1, 2, 0)
+                     
+                # Shift from [-1, 1] to [0, 1] for visualization
+                single_img = (single_img + 1.0) / 2.0
+                single_img = torch.clamp(single_img, 0, 1)
+                     
+                imgs_list.append(single_img)
+
+            img_concatenated = torch.cat(imgs_list, axis=1)
             img_concatenated = img_concatenated.cpu().numpy()
             images_to_log.append(wandb.Image(img_concatenated))
 
@@ -400,11 +592,37 @@ def train_loop(config: _config.TrainConfig):
             paligemma_variant=getattr(config.model, "paligemma_variant", "gemma_2b"),
             action_expert_variant=getattr(config.model, "action_expert_variant", "gemma_300m"),
             pi05=getattr(config.model, "pi05", False),
+            state_norm_stats=data_config.norm_stats.get("state") if data_config.norm_stats is not None else None,
+            state_use_quantile_norm=data_config.use_quantile_norm,
         )
     else:
         model_cfg = config.model
         # Update dtype to match pytorch_training_precision
         object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
+        object.__setattr__(model_cfg, "state_norm_stats", data_config.norm_stats.get("state") if data_config.norm_stats is not None else None)
+        object.__setattr__(model_cfg, "state_use_quantile_norm", data_config.use_quantile_norm)
+
+    # Mirror stage-schedule controls from the TrainConfig onto the model config so the
+    # PyTorch model can apply the same runtime schedule inside forward/resume paths.
+    for attr in (
+        "stage1_steps",
+        "stage2_steps",
+        "stage3_steps",
+        "stage1_render_weight",
+        "stage2_render_weight",
+        "stage3_render_weight",
+        "stage4_render_weight",
+        "stage1_train_action",
+        "stage1_freeze_velocity_head",
+        "stage2_freeze_static_head",
+        "stage2_freeze_prefix_vlm",
+        "stage2_shared_backbone_lr_scale",
+        "stage2_world_loss_multiplier",
+        "stage2_keep_world_model_trainable",
+        "stage4_freeze_world_model",
+        "stage4_disable_world_model_losses",
+    ):
+        object.__setattr__(model_cfg, attr, getattr(config, attr))
 
     model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
 
@@ -421,6 +639,11 @@ def train_loop(config: _config.TrainConfig):
         log_memory_usage(device, 0, "after_model_creation")
 
     # Enable memory optimizations for large-scale training
+    # Always enable expandable_segments to avoid fragmentation (helps with OOM)
+    if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        logging.info("Enabled memory optimizations (expandable_segments)")
+    
     if world_size >= 8:
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -429,24 +652,36 @@ def train_loop(config: _config.TrainConfig):
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
+    ddp_static_graph = world_size >= 8 and not staged_training_enabled
+    if use_ddp and is_main:
+        if ddp_static_graph:
+            logging.info("DDP static_graph enabled (8+ GPUs and no staged training detected)")
+        elif world_size >= 8 and staged_training_enabled:
+            logging.info("DDP static_graph disabled because staged training changes the backward graph across steps")
+
     if use_ddp:
         model = torch.nn.parallel.DistributedDataParallel(
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
             find_unused_parameters=True,  # Disable for memory efficiency
             gradient_as_bucket_view=True,  # Enable for memory efficiency
-            static_graph=world_size >= 8,  # Enable for 8+ GPUs
+            static_graph=ddp_static_graph,
         )
 
     # Load weights from weight_loader if specified (for fine-tuning)
     if config.pytorch_weight_path is not None:
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
-        model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
+        if os.path.isdir(config.pytorch_weight_path):
+            model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
+        else:
+            model_path = config.pytorch_weight_path
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"PyTorch weight file not found: {model_path}")
         safetensors.torch.load_model(
-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path
+            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path, strict=False
         )
-        logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
+        logging.info(f"Loaded PyTorch weights from {model_path}")
 
     # Optimizer + learning rate schedule from config
     warmup_steps = config.lr_schedule.warmup_steps
@@ -454,14 +689,11 @@ def train_loop(config: _config.TrainConfig):
     decay_steps = config.lr_schedule.decay_steps
     end_lr = config.lr_schedule.decay_lr
 
-    # Create optimizer with config parameters
-    optim = torch.optim.AdamW(
-        model.parameters(),
-        lr=peak_lr,
-        betas=(config.optimizer.b1, config.optimizer.b2),
-        eps=config.optimizer.eps,
-        weight_decay=config.optimizer.weight_decay,
-    )
+    # Get the underlying model (unwrap DDP if needed)
+    raw_model = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+
+    # Create optimizer with fixed parameter groups so stage-specific LR scaling remains stable across resumes
+    optim = _create_optimizer(raw_model, config, peak_lr)
 
     # Load checkpoint if resuming
     global_step = 0
@@ -506,6 +738,58 @@ def train_loop(config: _config.TrainConfig):
         else None
     )
 
+    if staged_training_enabled and is_main:
+        stage1_train_action = getattr(config, "stage1_train_action", False)
+        stage2_world_loss_multiplier = getattr(config, "stage2_world_loss_multiplier", 0.0)
+        stage2_keep_world_model_trainable = getattr(config, "stage2_keep_world_model_trainable", False)
+        stage2_freeze_prefix_vlm = getattr(config, "stage2_freeze_prefix_vlm", False)
+        logging.info("=== Staged Training Enabled ===")
+        logging.info(
+            f"Stage 1 (Representation/world-model): steps 0-{stage1_steps}, render_weight={stage1_render_weight}, "
+            f"image_fusion=on, action={'on' if stage1_train_action else 'off'}, world_losses=on"
+        )
+        logging.info(
+            f"Stage 2 (Action-focused): steps {stage1_steps}-{config.num_train_steps}, "
+            f"render_weight={stage2_render_weight}, world_loss_multiplier={stage2_world_loss_multiplier}, "
+            f"world_model_trainable={stage2_keep_world_model_trainable}, freeze_prefix_vlm={stage2_freeze_prefix_vlm}, "
+            f"image_fusion=on, action=on"
+        )
+
+    def _apply_stage_for_step(step: int):
+        if not staged_training_enabled:
+            return
+        if step < stage1_steps:
+            if not hasattr(raw_model, '_stage_applied') or raw_model._stage_applied != 1:
+                _apply_stage_state(
+                    raw_model,
+                    optim,
+                    config,
+                    1,
+                    stage1_render_weight,
+                    is_main=is_main,
+                    label=(
+                        "=== Stage 1 Active: Representation/world-model training "
+                        f"(image_fusion=on, action={'on' if getattr(config, 'stage1_train_action', False) else 'off'}, world_losses=on) ==="
+                    ),
+                )
+        else:
+            if not hasattr(raw_model, '_stage_applied') or raw_model._stage_applied != 2:
+                _apply_stage_state(
+                    raw_model,
+                    optim,
+                    config,
+                    2,
+                    stage2_render_weight,
+                    is_main=is_main,
+                    label=(
+                        "=== Stage 2 Active: Action-focused training "
+                        f"(image_fusion=on, action=on, freeze_prefix_vlm={getattr(config, 'stage2_freeze_prefix_vlm', False)}, "
+                        "weak world supervision) ==="
+                    ),
+                )
+
+    _apply_stage_for_step(global_step)
+
     while global_step < config.num_train_steps:
         # Set epoch for distributed training
         if use_ddp and hasattr(loader, "set_epoch"):
@@ -516,17 +800,19 @@ def train_loop(config: _config.TrainConfig):
             if global_step >= config.num_train_steps:
                 break
 
-            # The unified data loader returns (observation, actions) tuple
+            # Staged training: apply correct stage based on current global_step (checked every step)
+            _apply_stage_for_step(global_step)
             observation = jax.tree.map(lambda x: x.to(device), observation)  # noqa: PLW2901
             actions = actions.to(torch.float32)  # noqa: PLW2901
             actions = actions.to(device)  # noqa: PLW2901
 
             # Update LR
+            base_lr = lr_schedule(global_step)
             for pg in optim.param_groups:
-                pg["lr"] = lr_schedule(global_step)
+                pg["lr"] = base_lr * float(pg.get("lr_scale", 1.0))
 
             # Forward pass
-            losses = model(observation, actions)
+            losses = model(observation, actions, step=global_step)
             # Ensure losses is a tensor and handle different return types
             if isinstance(losses, list | tuple):
                 losses = torch.stack(losses)
@@ -538,15 +824,43 @@ def train_loop(config: _config.TrainConfig):
             # Backward pass
             loss.backward()
 
+            if is_main and global_step % 100 == 0:
+                lora_stats = compute_lora_grad_stats(model)
+                logging.info(
+                    "Step %d: LoRA grad_norm=%.6f param_norm=%.6f params_with_grad=%d/%d",
+                    global_step,
+                    lora_stats["lora_grad_norm"],
+                    lora_stats["lora_param_norm"],
+                    lora_stats["lora_with_grad_count"],
+                    lora_stats["lora_param_count"],
+                )
+
             # Log memory usage after backward pass
             if global_step < 5 and is_main and torch.cuda.is_available():
                 log_memory_usage(device, global_step, "after_backward")
 
+            # NaN gradient sanitization: replace NaN/Inf gradients with 0
+            # This allows action loss gradients (typically fine) to still update
+            # while zeroing out problematic render loss gradients
+            # (e.g. from degenerate Gaussians, numerical overflow in SH evaluation).
+            nan_grad_count = 0
+            for param in model.parameters():
+                if param.grad is not None and not torch.isfinite(param.grad).all():
+                    nan_grad_count += 1
+                    param.grad = torch.nan_to_num(param.grad, nan=0.0, posinf=0.0, neginf=0.0)
+
             # Gradient clipping
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
 
-            # Optimizer step
-            optim.step()
+            if torch.isfinite(grad_norm):
+                optim.step()
+            else:
+                # This should rarely happen now since we sanitized NaN grads above
+                logging.warning(f"Step {global_step}: grad_norm is {grad_norm} after sanitization, skipping optimizer step")
+
+            if nan_grad_count > 0 and global_step % 100 == 0:
+                logging.warning(f"Step {global_step}: sanitized NaN grads in {nan_grad_count} params, grad_norm={grad_norm:.4f}")
+
             optim.zero_grad(set_to_none=True)
 
             # Clear gradients more aggressively

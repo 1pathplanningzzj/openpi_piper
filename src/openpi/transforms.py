@@ -187,77 +187,36 @@ class ResizeImages(DataTransformFn):
     width: int
 
     def __call__(self, data: DataDict) -> DataDict:
-
-        def _prepare_image(img):
-            if hasattr(img, "numpy"):
-                img = img.numpy()
-            
-            # Debugging info
-            # print(f"DEBUG: Processing image with shape {img.shape}, dtype {img.dtype}")
-
-            if np.issubdtype(img.dtype, np.floating):
-                 if img.max() <= 1.0:
-                    img = (img * 255).astype(np.uint8)
-                 else:
-                    img = img.astype(np.uint8)
-            
-            # Handle Channel-First (C, H, W) -> Channel-Last (H, W, C)
-            if img.ndim == 3 and img.shape[0] in [1, 3] and img.shape[-1] not in [1, 3]:
-                img = np.transpose(img, (1, 2, 0))
-            
-            return img
-
         data["image"] = {
-            k: image_tools.resize_with_pad(_prepare_image(v), self.height, self.width)
+            k: image_tools.resize_with_pad(_prepare_image_for_resize(v), self.height, self.width)
             for k, v in data["image"].items()
         }
-        
-        # Add image mask if not present (assuming all valid)
-        if "image_mask" not in data:
-             # Masks should be 1-dim (True/False) per image if *b matches batch dims,
-             # BUT jaxtyping says Bool[Array, '*b'].
-             # Let's see what *b corresponds to.
-             # In from_dict, images are [32, 224, 224, 3]. So *b is (32,).
-             # Wait, jaxtyping error says actual value: {'cam_high': bool[32,224,224]}
-             # But expected  Bool[Array, '*b']. If b=(32,), then mask should be (32,).
-             # It seems Pi0 expects a single bool per image? Or per pixel?
-             # Let's check model.py definition again.
-             pass 
 
         if "image_mask" not in data:
-             # Based on the error: Actual value: {'cam_high': bool[32,224,224]...}
-             # The mask I created was (H, W).
-             # If "image_masks" is meant to be per-image (e.g. valid/invalid frame within a sequence),
-             # or per-pixel mask?
-             # The error message implies '*b' matches (32,), so mask should likely be just (32,) or (32, 1, 1)?
-             # No, if images are *b h w c, and mask is *b.
-             # That means one boolean per image in the batch.
-             
-             # However, since this transform runs on single items generally (before batching?), or batched?
-             # resize_with_pad takes single images usually, or batch?
-             # "images: A batch of images in [..., height, width, channel] format."
-             
-             # The data coming into __call__ seems to involve a batch dimension if it's running in DataLoader worker 
-             # on a chunk? Or maybe 'data' here is a single sample?
-             # The error says "Actual value ... bool[32, 224, 224]".
-             # This means my code `np.ones((self.height, self.width), dtype=bool)` created a 224x224 mask.
-             # And it was batched to [32, 224, 224].
-             
-             # If the model expects *b (just batch dims), then it expects a scalar boolean per image (is the image valid?).
-             # Since we are training on valid images, we should provide True.
-             
-             # The transform is applied on UNSHAPED data usually in a dataset, but here it seems batched?
-             # DataLoader collates them.
-             
-             # Ah, `dataset[index]` returns a single item.
-             # So my code `np.ones((self.height, self.width))` creates `(224, 224)`.
-             # Then it gets batched to `(32, 224, 224)`.
-             # But jaxtyping `Bool[Array, '*b']` where images are `*b h w c` means mask should NOT have h w.
-             # So mask should be a scalar `True` for each item.
-             
-             data["image_mask"] = {k: np.array(True) for k in data["image"]}
+            data["image_mask"] = {k: np.array(True) for k in data["image"]}
 
         return data
+
+
+def _prepare_image_for_resize(img: np.ndarray) -> np.ndarray:
+    if hasattr(img, "numpy"):
+        img = img.numpy()
+
+    if np.issubdtype(img.dtype, np.floating):
+        if img.max() <= 1.0:
+            img = (img * 255).astype(np.uint8)
+        else:
+            img = img.astype(np.uint8)
+
+    # Single image channel-first: [C, H, W] -> [H, W, C]
+    if img.ndim == 3 and img.shape[0] in (1, 3) and img.shape[-1] not in (1, 3):
+        return np.transpose(img, (1, 2, 0))
+
+    # Temporal image sequence channel-first: [T, C, H, W] -> [T, H, W, C]
+    if img.ndim == 4 and img.shape[1] in (1, 3) and img.shape[-1] not in (1, 3):
+        return np.transpose(img, (0, 2, 3, 1))
+
+    return img
 
 
 @dataclasses.dataclass(frozen=True)
@@ -285,7 +244,8 @@ class DeltaActions(DataTransformFn):
         state, actions = data["state"], data["actions"]
         mask = np.asarray(self.mask)
         dims = mask.shape[-1]
-        actions[..., :dims] -= np.expand_dims(np.where(mask, state[..., :dims], 0), axis=-2)
+        reference_state = _get_action_reference_state(state, actions)
+        actions[..., :dims] -= np.expand_dims(np.where(mask, reference_state[..., :dims], 0), axis=-2)
         data["actions"] = actions
 
         return data
@@ -307,10 +267,24 @@ class AbsoluteActions(DataTransformFn):
         state, actions = data["state"], data["actions"]
         mask = np.asarray(self.mask)
         dims = mask.shape[-1]
-        actions[..., :dims] += np.expand_dims(np.where(mask, state[..., :dims], 0), axis=-2)
+        reference_state = _get_action_reference_state(state, actions)
+        actions[..., :dims] += np.expand_dims(np.where(mask, reference_state[..., :dims], 0), axis=-2)
         data["actions"] = actions
 
         return data
+
+
+def _get_action_reference_state(state: np.ndarray, actions: np.ndarray) -> np.ndarray:
+    """Select the state frame that action delta transforms should use.
+
+    Standard policies provide a single state per action chunk. World-model training can also
+    provide a temporal state sequence shaped like ``[..., T, D]`` alongside ``[..., H, D]``
+    actions. In that case we use the current state at index 0 as the reference frame.
+    """
+
+    if np.ndim(state) == np.ndim(actions):
+        return state[..., 0, :]
+    return state
 
 
 @dataclasses.dataclass(frozen=True)

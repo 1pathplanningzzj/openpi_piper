@@ -18,12 +18,86 @@ def make_one_arm_example() -> dict:
 
 
 def _parse_image(image) -> np.ndarray:
-    image = np.asarray(image)
+    if isinstance(image, dict):
+        if "bytes" in image:
+            from PIL import Image
+            import io
+
+            image = Image.open(io.BytesIO(image["bytes"]))
+            image = np.array(image)
+        else:
+            raise ValueError(f"Unexpected dict format for image: {image.keys()}")
+    elif isinstance(image, (list, tuple)) and len(image) > 0 and isinstance(image[0], dict):
+        from PIL import Image
+        import io
+
+        frames = []
+        for img_dict in image:
+            if "bytes" not in img_dict:
+                raise ValueError(f"Unexpected dict format for image: {img_dict.keys()}")
+            img = Image.open(io.BytesIO(img_dict["bytes"]))
+            frames.append(np.array(img))
+        image = np.stack(frames, axis=0)
+        return image
+    else:
+        image = np.asarray(image)
+
     if np.issubdtype(image.dtype, np.floating):
         image = (255 * image).astype(np.uint8)
-    if image.shape[0] == 3:
+
+    if image.ndim == 3 and image.shape[0] == 3:
         image = einops.rearrange(image, "c h w -> h w c")
+    elif image.ndim == 4 and image.shape[1] == 3:
+        image = einops.rearrange(image, "t c h w -> t h w c")
+
     return image
+
+
+def _default_image_mask(model_type: _model.ModelType) -> dict[str, np.bool_]:
+    return {
+        "base_0_rgb": np.True_,
+        "left_wrist_0_rgb": np.True_,
+        "right_wrist_0_rgb": np.True_ if model_type == _model.ModelType.PI0_FAST else np.False_,
+    }
+
+
+def _expand_to_temporal(image: np.ndarray, temporal_len: int | None) -> np.ndarray:
+    if temporal_len is None or image.ndim == 4:
+        return image
+    return np.stack([image] * temporal_len, axis=0)
+
+
+def _resolve_inputs(data: dict, model_type: _model.ModelType) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, np.bool_]]:
+    default_mask = _default_image_mask(model_type)
+
+    if "observation/image" in data:
+        state = data["observation/state"]
+        base_image = _parse_image(data["observation/image"])
+        wrist_image = _parse_image(data["observation/wrist_image"])
+        right_wrist_image = np.zeros_like(base_image)
+        image_mask = default_mask
+    elif "image" in data:
+        state = data["state"]
+        image_dict = data["image"]
+        base_image = _parse_image(image_dict["base_0_rgb"])
+        wrist_image = _parse_image(image_dict["left_wrist_0_rgb"])
+        right_wrist_value = image_dict.get("right_wrist_0_rgb")
+        right_wrist_image = _parse_image(right_wrist_value) if right_wrist_value is not None else np.zeros_like(base_image)
+        image_mask_data = data.get("image_mask", {})
+        image_mask = {
+            "base_0_rgb": np.bool_(image_mask_data.get("base_0_rgb", default_mask["base_0_rgb"])),
+            "left_wrist_0_rgb": np.bool_(image_mask_data.get("left_wrist_0_rgb", default_mask["left_wrist_0_rgb"])),
+            "right_wrist_0_rgb": np.bool_(image_mask_data.get("right_wrist_0_rgb", default_mask["right_wrist_0_rgb"])),
+        }
+    else:
+        raise KeyError("Expected either observation/image or image in policy inputs")
+
+    temporal_len = next((img.shape[0] for img in (base_image, wrist_image, right_wrist_image) if img.ndim == 4), None)
+    base_image = _expand_to_temporal(base_image, temporal_len)
+    wrist_image = _expand_to_temporal(wrist_image, temporal_len)
+    right_wrist_image = _expand_to_temporal(right_wrist_image, temporal_len)
+
+    return state, base_image, wrist_image, right_wrist_image, image_mask
 
 
 @dataclasses.dataclass(frozen=True)
@@ -35,50 +109,24 @@ class VlnaLiberoInputs(transforms.DataTransformFn):
     the correct elements of your dataset into the model.
     """
 
-    # Determines which model will be used.
-    # Do not change this for your own dataset.
     model_type: _model.ModelType
 
     def __call__(self, data: dict) -> dict:
-        # Possibly need to parse images to uint8 (H,W,C) since LeRobot automatically
-        # stores as float32 (C,H,W), gets skipped for policy inference.
-        # Keep this for your own dataset, but if your dataset stores the images
-        # in a different key than "observation/image" or "observation/wrist_image",
-        # you should change it below.
-        # Pi0 models support three image inputs at the moment: one third-person view,
-        # and two wrist views (left and right). If your dataset does not have a particular type
-        # of image, e.g. wrist images, you can comment it out here and replace it with zeros like we do for the
-        # right wrist image below.
-        #base_image = _parse_image(data["observation/image"])
-        #wrist_image = _parse_image(data["observation/wrist_image"])
-        base_image = _parse_image(data["observation/image"])
-        wrist_image = _parse_image(data["observation/wrist_image"])
+        state, base_image, wrist_image, right_wrist_image, image_mask = _resolve_inputs(data, self.model_type)
 
-        # Create inputs dict. Do not change the keys in the dict below.
         inputs = {
-            "state": data["observation/state"],
+            "state": state,
             "image": {
                 "base_0_rgb": base_image,
                 "left_wrist_0_rgb": wrist_image,
-                # Pad any non-existent images with zero-arrays of the appropriate shape.
-                "right_wrist_0_rgb": np.zeros_like(base_image),
+                "right_wrist_0_rgb": right_wrist_image,
             },
-            "image_mask": {
-                "base_0_rgb": np.True_,
-                "left_wrist_0_rgb": np.True_,
-                # We only mask padding images for pi0 model, not pi0-FAST. Do not change this for your own dataset.
-                "right_wrist_0_rgb": np.True_ if self.model_type == _model.ModelType.PI0_FAST else np.False_,
-            },
+            "image_mask": image_mask,
         }
 
-        # Pad actions to the model action dimension. Keep this for your own dataset.
-        # Actions are only available during training.
         if "actions" in data:
             inputs["actions"] = data["actions"]
 
-        # Pass the prompt (aka language instruction) to the model.
-        # Keep this for your own dataset (but modify the key if the instruction is not
-        # stored in "prompt"; the output dict always needs to have the key "prompt").
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
 
@@ -95,8 +143,4 @@ class VlnaLiberoOutputs(transforms.DataTransformFn):
     """
 
     def __call__(self, data: dict) -> dict:
-        # Only return the first N actions -- since we padded actions above to fit the model action
-        # dimension, we need to now parse out the correct number of actions in the return dict.
-        # For Libero, we only return the first 7 actions (since the rest is padding).
-        # For your own dataset, replace `7` with the action dimension of your dataset.
         return {"actions": np.asarray(data["actions"][:, :7])}

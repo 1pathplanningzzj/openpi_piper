@@ -1,5 +1,5 @@
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import flax.nnx as nnx
 import jax
@@ -29,6 +29,50 @@ class Pi0Config(_model.BaseModelConfig):
     # - the state input is part of the discrete language tokens rather than a continuous input that is part of the suffix
     # - the action expert uses adaRMSNorm to inject the flow matching timestep
     pi05: bool = False
+    # Optional state normalization metadata for PyTorch-only conditioning paths.
+    state_norm_stats: Any | None = None
+    state_use_quantile_norm: bool | None = None
+    # Whether to use 3D Gaussian Splatting Encoder as additional conditioning.
+    use_gaussian: bool = False
+    use_current_gaussian_tokens_in_prefix: bool = False
+    use_future_motion_tokens_in_prefix: bool = True
+    action_warmup_steps: int = 10_000
+    use_single_frame_mode: bool = False
+    # Whether to use BiDirectional World Model for aux loss.
+    use_world_model: bool = False
+    future_prediction_horizon: int = 5
+    temporal_context_offsets: tuple[int, ...] | None = (-2, -1, 0)
+    future_prediction_offsets: tuple[int, ...] | None = None
+    unfreeze_vggt_encoder: bool = False
+    unfreeze_vggt_decoder_only: bool = True
+    current_frame_recon_loss_weight: float = 0.5
+    render_loss_weight: float = 0.1
+    depth_loss_weight: float = 0.02
+    delta_depth_loss_weight: float = 0.0
+    use_future_depth_aux: bool = False
+    future_depth_aux_loss_weight: float = 0.0
+    future_depth_aux_downsample: int = 2
+    delta_depth_first_horizon_only: bool = False
+    use_incremental_depth: bool = False
+    use_velocity_future_gaussians: bool = False
+    velocity_world_model_scale: float = 1.0
+    num_motion_slots: int = 8
+    slot_assignment_temperature: float = 1.0
+    slot_translation_scale: float | None = None
+    slot_rotation_scale: float = 1.0
+    slot_entropy_loss_weight: float = 0.0
+    slot_balance_loss_weight: float = 0.0
+    slot_transform_reg_weight: float = 0.0
+    flow_loss_weight: float = 0.0
+    flow_loss_type: str = "smooth_l1"
+    flow_first_horizon_only: bool = True
+    flow_horizon_weights: tuple[float, ...] | None = None
+    flow_loss_channel_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    use_lpips: bool = False
+    lpips_weight: float = 0.1
+    future_delta_reg_weight: float = 1e-4
+    future_horizon_curriculum_steps: int = 5_000
+    future_horizon_early_min_weight: float = 0.2
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 

@@ -321,7 +321,15 @@ We will collect common issues and their solutions here. If you encounter an issu
 | Import errors when running examples       | Make sure you've installed all dependencies with `uv sync`. Some examples may have additional requirements listed in their READMEs.                    |
 | Action dimensions mismatch                | Verify your data processing transforms match the expected input/output dimensions of your robot. Check the action space definitions in your policy classes.                                  |
 | Diverging training loss                            | Check the `q01`, `q99`, and `std` values in `norm_stats.json` for your dataset. Certain dimensions that are rarely used can end up with very small `q01`, `q99`, or `std` values, leading to huge states and actions after normalization. You can manually adjust the norm stats as a workaround. |
+
 uv run --active scripts/serve_policy.py policy:checkpoint \
   --policy.config=my_real_data_config \
   --policy.dir=/data/zijianzhang/real_robot_train_ckpts/my_real_data_config/my_real_run/4000 \
   --port=8000
+
+
+
+python scripts/serve_policy.py --env THU_VLNA --port 8000 \
+  policy:checkpoint \
+  --policy.config=my_real_data_0416_pi05_pytorch_config \
+  --policy.dir=/data/zijianzhang/real_robot_train_ckpts_pytorch/my_real_data_0416_pi05_pytorch_config/my_real_data_0416_run_pi05_pytorch/40000

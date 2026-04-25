@@ -94,6 +94,12 @@ class Observation(Generic[ArrayT]):
     # Low-dimensional robot state.
     state: at.Float[ArrayT, "*b s"]
 
+    # Optional Gaussian/world-model supervision inputs.
+    depth: ArrayT | None = None
+    wrist_depth: ArrayT | None = None
+    flow_3d: ArrayT | None = None
+    flow_valid_mask: ArrayT | None = None
+
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
     # Tokenized prompt mask.
@@ -112,16 +118,124 @@ class Observation(Generic[ArrayT]):
         # Ensure that tokenized_prompt and tokenized_prompt_mask are provided together.
         if ("tokenized_prompt" in data) != ("tokenized_prompt_mask" in data):
             raise ValueError("tokenized_prompt and tokenized_prompt_mask must be provided together.")
-        # If images are uint8, convert them to [-1, 1] float32.
+
+        batch_dims_from_images = None
+
         for key in data["image"]:
-            if data["image"][key].dtype == np.uint8:
-                data["image"][key] = data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
-            elif hasattr(data["image"][key], "dtype") and data["image"][key].dtype == torch.uint8:
-                data["image"][key] = data["image"][key].to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+            image = data["image"][key]
+
+            if isinstance(image, torch.Tensor):
+                if image.dtype == torch.uint8:
+                    image = image.to(torch.float32) / 255.0 * 2.0 - 1.0
+
+                # Observation expects channel-last images for both batched and temporal inputs.
+                if image.ndim == 5 and image.shape[2] in (1, 3) and image.shape[-1] not in (1, 3):
+                    image = image.permute(0, 1, 3, 4, 2)
+                elif image.ndim == 4 and image.shape[1] in (1, 3) and image.shape[-1] not in (1, 3):
+                    image = image.permute(0, 2, 3, 1)
+            elif hasattr(image, "dtype") and image.dtype == np.uint8:
+                image = image.astype(np.float32) / 255.0 * 2.0 - 1.0
+
+            data["image"][key] = image
+            if batch_dims_from_images is None and hasattr(image, "shape") and len(image.shape) >= 3:
+                batch_dims_from_images = image.shape[:-3]
+
+        for key in data["image_mask"]:
+            mask = data["image_mask"][key]
+            img = data["image"].get(key)
+
+            if isinstance(mask, torch.Tensor):
+                if mask.dtype != torch.bool:
+                    mask = mask.to(torch.bool)
+                if isinstance(img, torch.Tensor) and img.ndim == 5 and mask.ndim == 1:
+                    mask = mask.unsqueeze(1).expand(-1, img.shape[1])
+            elif hasattr(mask, "ndim") and img is not None and hasattr(img, "ndim") and img.ndim == 5 and mask.ndim == 1:
+                if isinstance(mask, np.ndarray):
+                    mask = np.broadcast_to(mask[:, None], (mask.shape[0], img.shape[1]))
+                else:
+                    mask = jnp.broadcast_to(mask[:, None], (mask.shape[0], img.shape[1]))
+
+            data["image_mask"][key] = mask
+
+        if batch_dims_from_images is not None and len(batch_dims_from_images) > 1:
+            time_dim = batch_dims_from_images[1]
+
+            prompt = data.get("tokenized_prompt")
+            if prompt is not None:
+                if isinstance(prompt, torch.Tensor):
+                    if prompt.ndim == 2 and prompt.shape[0] == batch_dims_from_images[0]:
+                        data["tokenized_prompt"] = prompt.unsqueeze(1).expand(-1, time_dim, -1)
+                elif hasattr(prompt, "ndim") and prompt.ndim == 2 and prompt.shape[0] == batch_dims_from_images[0]:
+                    if isinstance(prompt, np.ndarray):
+                        data["tokenized_prompt"] = np.broadcast_to(
+                            prompt[:, None, :], (prompt.shape[0], time_dim, prompt.shape[1])
+                        )
+                    else:
+                        data["tokenized_prompt"] = jnp.broadcast_to(
+                            prompt[:, None, :], (prompt.shape[0], time_dim, prompt.shape[1])
+                        )
+
+            prompt_mask = data.get("tokenized_prompt_mask")
+            if prompt_mask is not None:
+                if isinstance(prompt_mask, torch.Tensor):
+                    if prompt_mask.ndim == 2 and prompt_mask.shape[0] == batch_dims_from_images[0]:
+                        data["tokenized_prompt_mask"] = prompt_mask.unsqueeze(1).expand(-1, time_dim, -1)
+                elif (
+                    hasattr(prompt_mask, "ndim")
+                    and prompt_mask.ndim == 2
+                    and prompt_mask.shape[0] == batch_dims_from_images[0]
+                ):
+                    if isinstance(prompt_mask, np.ndarray):
+                        data["tokenized_prompt_mask"] = np.broadcast_to(
+                            prompt_mask[:, None, :], (prompt_mask.shape[0], time_dim, prompt_mask.shape[1])
+                        )
+                    else:
+                        data["tokenized_prompt_mask"] = jnp.broadcast_to(
+                            prompt_mask[:, None, :], (prompt_mask.shape[0], time_dim, prompt_mask.shape[1])
+                        )
+
+            state = data["state"]
+            if isinstance(state, torch.Tensor):
+                if state.dtype != torch.float32:
+                    state = state.to(torch.float32)
+                if state.ndim == 2 and state.shape[0] == batch_dims_from_images[0]:
+                    state = state.unsqueeze(1).expand(-1, time_dim, -1)
+                elif state.ndim == 3 and state.shape[0] == batch_dims_from_images[0] and state.shape[1] != time_dim:
+                    if state.shape[1] < time_dim:
+                        last_frame = state[:, -1:, :]
+                        state = torch.cat([state, last_frame.repeat(1, time_dim - state.shape[1], 1)], dim=1)
+                    else:
+                        state = state[:, :time_dim, :]
+                data["state"] = state
+            elif hasattr(state, "ndim"):
+                if isinstance(state, np.ndarray) and state.dtype != np.float32:
+                    state = state.astype(np.float32)
+                if state.ndim == 2 and state.shape[0] == batch_dims_from_images[0]:
+                    if isinstance(state, np.ndarray):
+                        state = np.broadcast_to(state[:, None, :], (state.shape[0], time_dim, state.shape[1]))
+                    else:
+                        state = jnp.broadcast_to(state[:, None, :], (state.shape[0], time_dim, state.shape[1]))
+                elif state.ndim == 3 and state.shape[0] == batch_dims_from_images[0] and state.shape[1] != time_dim:
+                    if state.shape[1] < time_dim:
+                        last_frame = state[:, -1:, :]
+                        if isinstance(state, np.ndarray):
+                            padding = np.repeat(last_frame, time_dim - state.shape[1], axis=1)
+                            state = np.concatenate([state, padding], axis=1)
+                        else:
+                            padding = jnp.repeat(last_frame, time_dim - state.shape[1], axis=1)
+                            state = jnp.concatenate([state, padding], axis=1)
+                    else:
+                        state = state[:, :time_dim, :]
+                data["state"] = state
+
         return cls(
             images=data["image"],
             image_masks=data["image_mask"],
             state=data["state"],
+            depth=data.get("observation/depth", data.get("depth")),
+            wrist_depth=data.get("observation/wrist_depth", data.get("wrist_depth")),
+            flow_3d=data.get("observation/flow_3d", data.get("flow_3d")),
+            flow_valid_mask=data.get("observation/flow_valid_mask", data.get("flow_valid_mask")),
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
@@ -201,6 +315,10 @@ def preprocess_observation(
         images=out_images,
         image_masks=out_masks,
         state=observation.state,
+        depth=observation.depth,
+        wrist_depth=observation.wrist_depth,
+        flow_3d=observation.flow_3d,
+        flow_valid_mask=observation.flow_valid_mask,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
         token_ar_mask=observation.token_ar_mask,
